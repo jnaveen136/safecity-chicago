@@ -1,0 +1,50 @@
+{
+  "A_original_setup": {
+    "XGBoost": {
+      "R2": 0.9756,
+      "MAE": 0.2071
+    },
+    "LightGBM": {
+      "R2": 0.9755,
+      "MAE": 0.2069
+    },
+    "XGBoost without target ingredients (still random split)": {
+      "R2": 0.7631,
+      "MAE": 0.7388
+    }
+  },
+  "B_forecast_2025": {
+    "rows_train": 61536,
+    "rows_test": 61536,
+    "Persistence (last year's score)": {
+      "R2": 0.6057,
+      "MAE": 0.5225
+    },
+    "2-year average": {
+      "R2": 0.6908,
+      "MAE": 0.4689
+    },
+    "XGBoost": {
+      "R2": 0.7297,
+      "MAE": 0.4677
+    },
+    "LightGBM": {
+      "R2": 0.7275,
+      "MAE": 0.4683
+    },
+    "XGBoost + LightGBM average": {
+      "R2": 0.7303,
+      "MAE": 0.4667
+    },
+    "top_features_xgb": {
+      "log_risk_lag1": 0.5920000076293945,
+      "safety_lag2": 0.1589999943971634,
+      "safety_lag1": 0.0820000022649765,
+      "count_lag1": 0.04399999976158142,
+      "avg_cluster_prob_lag1": 0.02199999988079071,
+      "nb_log_risk_lag1": 0.012000000104308128,
+      "community_area": 0.008999999612569809,
+      "lon_grid": 0.00800000037997961
+    }
+  }
+}
