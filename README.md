@@ -1,0 +1,89 @@
+# SafeCity Chicago: a crime-aware urban safety platform
+
+SafeCity turns **1.08 million Chicago crime reports (Jan 2022 – May 2026)** into three tools:
+
+1. **A safety map:** a 0–10 safety score for every ~500 m cell of the city, for each hour of the day, built on **HDBSCAN** crime hotspots.
+2. **Safe walking routes:** **Dijkstra** shortest paths on the **1,060,708-edge** OpenStreetMap walking network (**OSMnx**). Each street's cost rises with the danger around it, weighted by the crime types the user cares about.
+3. **Where to live:** a neighbourhood recommender that blends the safety scores with socioeconomic data for Chicago's 77 community areas, as a constrained multi-criteria optimisation.
+
+The models are **XGBoost and LightGBM** regressors. The app is a **FastAPI** backend and a **React + Leaflet** frontend.
+
+<p align="center"><img src="docs/hotspot_map.png" width="760" alt="Hotspot map at 22:00"></p>
+
+> Original repository: [santhoshoff19-coder/SafeCity](https://github.com/santhoshoff19-coder/SafeCity). It held the deployed API, while the notebooks and frontend were excluded by `.gitignore`. This version rebuilds the full pipeline as reproducible code, verified against the original data outputs. See [What changed](#what-changed-from-the-original).
+
+## Pipeline
+
+```
+Chicago data portal ─► safecity.data ──► safecity.hotspots ──► safecity.risk ─────► safecity.models
+  (1.08M crimes)        clean, taxonomy    HDBSCAN (211          0–10 score per        XGBoost / LightGBM
+                        severity, place    hotspots)             cell × hour           (+ leakage check)
+                        weights                                       │
+OpenStreetMap ─────► safecity.graph ─────────────────────────────────┼─► backend (FastAPI) ─► frontend (React)
+  (OSMnx walk net)    1.06M edges → arrays                            │     /heatmap /safety
+Census indicators ─► safecity.neighbourhoods ─────────────────────────┘     /route /neighbourhood
+```
+
+| Step | What it does |
+|---|---|
+| `safecity/data.py` | Downloads every record since 2022 (paged; the original `$limit=600000` cut the download short), keeps geolocated records inside Chicago, maps 31 crime types to 6 categories with severities (violent / sexual 1.0, weapons 0.8, property 0.4, drugs 0.3, other 0.1), and weights each place type by how much it affects a pedestrian (street 1.0 … inside a residence 0.2) |
+| `safecity/hotspots.py` | **HDBSCAN** on all 1.08M points (in metres): **211 hotspots**, 34% of crimes are isolated "noise". Each crime gets a membership probability |
+| `safecity/risk.py` | For each cell × hour: `risk = Σ severity × place weight × hotspot probability`; `safety = 10 × (1 − log(1+risk) / max)`. Writes the score table, a per-category risk tensor and the heatmap JSON |
+| `safecity/models.py` | XGBoost / LightGBM: (A) the original setup reproduced, and (B) an honest next-year forecast (below) |
+| `safecity/graph.py` | OSMnx walking network → compact NumPy arrays (10 MB) for routing |
+| `safecity/routing.py` | `edge cost = length × (1 + 5 × danger)`; danger is recomputed from the user's crime-type weights, smoothed over neighbouring cells; SciPy Dijkstra for the safest and shortest routes |
+| `safecity/neighbourhoods.py` | Community-area table and the recommender: maximise Σ wᵢ · criterionᵢ subject to the rent budget |
+
+## Results
+
+### Safety-score models (`artifacts/model_results.json`)
+
+| Experiment | Model | R² |
+|---|---|---|
+| **A. Original setup**: features include `raw_crime_count` and `avg_cluster_prob`, random 80/20 split | XGBoost / LightGBM | 0.976 (0.957 on the original files) |
+| A, with those two features removed (still a random split) | XGBoost | 0.763 |
+| **B. Honest forecast**: predict each cell-hour's 2025 score from 2022–2024 only (hotspots re-fit on past years) | Persistence (last year's score) | 0.606 |
+| | 2-year average | 0.691 |
+| | XGBoost | 0.730 |
+| | LightGBM | 0.728 |
+| | **XGBoost + LightGBM** | **0.730** |
+
+The safety score is *computed from* the crime count and the hotspot probabilities. A model given those columns is reconstructing a formula, not predicting anything, so experiment A's R² measures formula fit. Experiment B is the useful question, "how safe will this block be at 10 pm next year?". There the gradient-boosted models beat persistence by 0.12 R² (10.7% lower MAE).
+
+### Routing
+- Loop → Hyde Park at 22:00 (default weights): the safest route is **13.0 km with average safety 8.3/10**; the shortest is **11.3 km at 5.8/10**. That's a 15.7% detour.
+- The graph has 314,695 nodes and **1,060,708 edges**. The API starts in ~1 s using ~160 MB RAM (the NetworkX graph used 5.8 GB), and a route takes ~0.5 s.
+
+## Run it
+
+```bash
+pip install -r requirements.txt
+# 1) data (or download the original Data/ folder and use --from-csv)
+python -m safecity.data
+python -m safecity.hotspots
+python -m safecity.risk
+python -m safecity.models
+python -m safecity.graph --download        # OSMnx; ~1M edges
+python -m safecity.neighbourhoods          # needs Data/chicago_socioeconomic.csv
+pytest -q                                  # checks on the committed artifacts
+
+cd backend && uvicorn main:app --reload    # http://localhost:8000/docs
+cd frontend && npm install && npm run dev  # http://localhost:5173 (VITE_API_URL to point elsewhere)
+```
+
+`artifacts/` holds everything the API needs (risk table, risk tensor, heatmaps, graph arrays, neighbourhoods), so the backend runs without the 1.5 GB raw data.
+
+## What changed from the original
+
+| Original | Problem | Now |
+|---|---|---|
+| Notebooks and `frontend/src` excluded by `.gitignore` (`*.ipynb`, `src/`, `*.csv`, `*.json`) | The ML pipeline and UI weren't in the repository | `safecity/` pipeline package, React app, small artifacts committed |
+| `data_pull.py` with `$limit=600000` | Silently truncated 1.08M records | Paged download |
+| Models trained on `raw_crime_count` and `avg_cluster_prob` with a random split | Circular: the target is computed from those inputs (R² 0.957) | Leakage documented and reproduced; honest temporal forecast added |
+| `/route` copied the whole 1M-edge graph per request (`G.copy()`) | Seconds per request and ~6 GB RAM; needed "lazy loading" on Render | NumPy arrays + SciPy Dijkstra: 160 MB, ~0.5 s |
+| Crime-type sliders (`violent`, `sexual`, …) accepted but never used | Routes ignored user preferences | Per-category risk tensor; danger recomputed per request |
+| Route stats read the first parallel edge | Could report the wrong street's length/danger | Stats use the edge Dijkstra actually used; safety is length-weighted |
+| Per-request DataFrame filter for `/safety` | Slow | Dictionary lookup |
+| Nominatim without caching, rate limit or city bounds | Policy violations; "Union Station" could resolve outside Chicago | Cached, ≤ 1 request/s, bounded to Chicago; `lat,lon` input also accepted |
+| Errors returned HTTP 200 `{"error": ...}`; CORS `*` with credentials | Clients can't detect failures; browsers reject that CORS combination | Proper 404/422 `HTTPException`s; credentials off |
+| Neighbourhood lifestyle columns | Undocumented | Documented as proxies of census indicators (income → rent, hardship → nightlife/walkability, poverty → family) |
