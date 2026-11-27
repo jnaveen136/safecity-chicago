@@ -1,273 +1,130 @@
-from fastapi import FastAPI
-from fastapi.middleware.cors import CORSMiddleware
-import pandas as pd
-import numpy as np
-import pickle
+"""SafeCity Chicago API.
+
+    cd backend && uvicorn main:app --reload        (needs ../artifacts, built by the pipeline)
+
+Endpoints
+  GET /heatmap?hour=22&category=combined|violent|sexual|weapons|property|drugs|other
+  GET /safety?lat=..&lon=..&hour=..           safety score of the grid cell at that hour
+  GET /route?start=..&end=..&hour=..&violent=..&sexual=..&weapons=..&property=..&drugs=..
+  GET /neighbourhood?min_rent=..&max_rent=..&safety_w=..&affordability_w=..&nightlife_w=..
+                    &family_w=..&walkability_w=..
+"""
 import json
-import os
-import networkx as nx
-import osmnx as ox
-from geopy.geocoders import Nominatim
-import warnings
-warnings.filterwarnings('ignore')
+import sys
+import threading
+import time
+from functools import lru_cache
+from pathlib import Path
 
-app = FastAPI(title="SafeCity Chicago API")
+import pandas as pd
+from fastapi import FastAPI, HTTPException, Query
+from fastapi.middleware.cors import CORSMiddleware
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from safecity.config import (ARTIFACTS, CATEGORIES, LAT_MAX, LAT_MIN, LON_MAX,  # noqa: E402
+                             LON_MIN, lat_grid, lon_grid)
+from safecity.neighbourhoods import recommend  # noqa: E402
+from safecity.routing import Router  # noqa: E402
 
-# ── Constants ──────────────────────────────────────────
-LAT_MIN, LON_MIN = 41.64, -87.94
-GRID_SIZE = 0.005
-DATA_DIR  = "Data" if os.path.exists("Data") else "../Data"
+app = FastAPI(title="SafeCity Chicago API", version="2.0")
+# Public, read-only API: any origin may call it, no cookies -> credentials off
+# (browsers reject allow_origins="*" combined with allow_credentials=True).
+app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["GET"], allow_headers=["*"])
 
-# ── Load only essential data on startup ────────────────
-print("Loading data...")
-risk_df  = pd.read_csv(f"{DATA_DIR}/risk_scores.csv")
-neigh_df = pd.read_csv(f"{DATA_DIR}/neighbourhood_data.csv")
-
-print("Loading road network...")
-G = ox.load_graphml(f"{DATA_DIR}/chicago_walk_network.graphml")
-
-print("Loading hourly maps...")
-hourly_combined = {}
-for hour in range(24):
-    path = f"{DATA_DIR}/hourly_maps/hour_{hour:02d}.json"
-    if os.path.exists(path):
-        with open(path) as f:
-            hourly_combined[hour] = json.load(f)
-
-hourly_category = {}
-for category in ['violent','sexual','weapons','property','drugs']:
-    hourly_category[category] = {}
-    for hour in range(24):
-        path = f"{DATA_DIR}/hourly_maps/{category}/hour_{hour:02d}.json"
-        if os.path.exists(path):
-            with open(path) as f:
-                hourly_category[category][hour] = json.load(f)
-
-# Edge dangers loaded lazily per request
-edge_dangers = {}
-EDGE_DANGER_DIR = f"{DATA_DIR}/edge_dangers"
-
-geolocator = Nominatim(user_agent="safecity_chicago_v2")
-
-print("All loaded. API ready.")
-
-# ── Helper functions ───────────────────────────────────
-def get_safety_score(lat, lon, hour):
-    lat_grid = int((lat - LAT_MIN) / GRID_SIZE)
-    lon_grid = int((lon - LON_MIN) / GRID_SIZE)
-
-    match = risk_df[
-        (risk_df['lat_grid'] == lat_grid) &
-        (risk_df['lon_grid'] == lon_grid) &
-        (risk_df['hour']     == hour)
-    ]
-
-    if len(match) == 0:
-        return 9.5, 'none', 0.0
-
-    row = match.iloc[0]
-    return (
-        float(row['safety_score']),
-        str(row['dominant_category']),
-        float(row['avg_cluster_prob'])
-    )
+print("Loading artifacts...")
+risk = pd.read_csv(ARTIFACTS / "risk_scores.csv")
+RISK = {(r.lat_grid, r.lon_grid, r.hour): (r.safety_score, r.dominant_category, r.avg_cluster_prob)
+        for r in risk.itertuples()}                                   # O(1) lookups instead of a DataFrame filter
+NEIGH = pd.read_csv(ARTIFACTS / "neighbourhood_data.csv")
+ROUTER = Router()
+print("API ready.")
 
 
-def build_weighted_graph_from_cache(hour, user_weights):
-    # Load edge danger for this hour only if not cached
-    if hour not in edge_dangers:
-        print(f"Loading edge dangers for hour {hour}...")
-        path = f"{EDGE_DANGER_DIR}/hour_{hour:02d}.pkl"
-        with open(path, "rb") as f:
-            edge_dangers[hour] = pickle.load(f)
-
-    dangers = edge_dangers[hour]
-    G_w = G.copy()
-
-    for u, v, k, data in G_w.edges(data=True, keys=True):
-        length = data.get('length', 10)
-        danger = dangers.get((u, v, k), 0)
-        crime_weight = length * (1 + danger * 5)
-        G_w[u][v][k]['crime_weight'] = crime_weight
-        G_w[u][v][k]['danger']       = danger
-
-    return G_w
+def _hour(hour: int) -> int:
+    if not 0 <= hour <= 23:
+        raise HTTPException(422, "hour must be 0..23")
+    return hour
 
 
-def geocode(address):
+# ---------------------------------------------------------------- geocoding
+_geo_lock, _last_call = threading.Lock(), [0.0]
+
+
+@lru_cache(maxsize=2048)
+def geocode(address: str) -> tuple[float, float] | None:
+    """Nominatim (OpenStreetMap) geocoder: cached, <= 1 request/s (their usage policy),
+    restricted to the Chicago bounding box so "Union Station" means Chicago's."""
+    from geopy.geocoders import Nominatim
+    with _geo_lock:
+        wait = 1.0 - (time.time() - _last_call[0])
+        if wait > 0:
+            time.sleep(wait)
+        _last_call[0] = time.time()
+        loc = Nominatim(user_agent="safecity-chicago-demo", timeout=10).geocode(
+            address, viewbox=[(LAT_MIN, LON_MIN), (LAT_MAX, LON_MAX)], bounded=True)
+    return (loc.latitude, loc.longitude) if loc else None
+
+
+def parse_place(text: str) -> tuple[float, float]:
+    """Accept "lat,lon" directly (no geocoding needed) or an address."""
     try:
-        print(f"Geocoding: {address}")
-        loc = geolocator.geocode(address)
-        if loc:
-            print(f"Found: {loc.latitude}, {loc.longitude}")
-            return loc.latitude, loc.longitude
-        print("Geocoding returned None")
-    except Exception as e:
-        print(f"Geocoding error: {e}")
-    return None, None
+        lat, lon = (float(x) for x in text.split(","))
+        return lat, lon
+    except ValueError:
+        pass
+    pt = geocode(text.strip())
+    if pt is None:
+        raise HTTPException(404, f"Could not find '{text}' in Chicago")
+    return pt
 
 
-# ── Endpoints ──────────────────────────────────────────
-
+# ---------------------------------------------------------------- endpoints
 @app.get("/")
 def root():
-    return {"status": "SafeCity API running"}
+    return {"status": "SafeCity API running", "graph_edges": int(len(ROUTER.u)), "cells": len(risk)}
 
 
 @app.get("/heatmap")
-def get_heatmap(hour: int = 22, category: str = "combined"):
-    if category == "combined":
-        data = hourly_combined.get(hour, [])
-    else:
-        data = hourly_category.get(category, {}).get(hour, [])
-    return {"hour": hour, "category": category, "data": data}
-
-
-@app.get("/route")
-def get_route(
-    start:    str,
-    end:      str,
-    hour:     int   = 22,
-    violent:  float = 10,
-    sexual:   float = 8,
-    weapons:  float = 7,
-    property: float = 5,
-    drugs:    float = 3
-):
-    try:
-        user_weights = {
-            'violent':  violent,
-            'sexual':   sexual,
-            'weapons':  weapons,
-            'property': property,
-            'drugs':    drugs
-        }
-
-        print(f"\n=== ROUTE REQUEST ===")
-        print(f"Start: {start}")
-        print(f"End:   {end}")
-        print(f"Hour:  {hour}")
-
-        s_lat, s_lon = geocode(start)
-        e_lat, e_lon = geocode(end)
-
-        print(f"Start coords: {s_lat}, {s_lon}")
-        print(f"End coords:   {e_lat}, {e_lon}")
-
-        if not s_lat or not e_lat:
-            return {"error": "Could not geocode one or both addresses"}
-
-        print("Building weighted graph...")
-        G_w = build_weighted_graph_from_cache(hour, user_weights)
-
-        print("Finding nearest nodes...")
-        s_node = ox.distance.nearest_nodes(G_w, s_lon, s_lat)
-        e_node = ox.distance.nearest_nodes(G_w, e_lon, e_lat)
-
-        print("Computing routes...")
-        safest_path   = nx.shortest_path(G_w, s_node, e_node, weight='crime_weight')
-        shortest_path = nx.shortest_path(G_w, s_node, e_node, weight='length')
-
-        def path_to_coords(path):
-            return [[G_w.nodes[n]['y'], G_w.nodes[n]['x']] for n in path]
-
-        def path_stats(path):
-            length, danger = 0, 0
-            for u, v in zip(path[:-1], path[1:]):
-                d = G_w[u][v]
-                k = list(d.keys())[0]
-                length += d[k].get('length', 10)
-                danger += d[k].get('danger', 0)
-            avg_danger = danger / max(len(path)-1, 1)
-            return {
-                'length_km':  round(length/1000, 2),
-                'avg_safety': round((1-avg_danger)*10, 2)
-            }
-
-        result = {
-            "start":    {"lat": s_lat, "lon": s_lon},
-            "end":      {"lat": e_lat, "lon": e_lon},
-            "safest":   {"coords": path_to_coords(safest_path),   "stats": path_stats(safest_path)},
-            "shortest": {"coords": path_to_coords(shortest_path), "stats": path_stats(shortest_path)}
-        }
-
-        print("Route computed successfully.")
-        return result
-
-    except Exception as e:
-        print(f"ERROR in route: {e}")
-        import traceback
-        traceback.print_exc()
-        return {"error": str(e)}
-
-
-@app.get("/neighbourhood")
-def get_neighbourhood(
-    min_rent:        float = 800,
-    max_rent:        float = 2000,
-    safety_w:        float = 10,
-    affordability_w: float = 5,
-    nightlife_w:     float = 3,
-    family_w:        float = 3,
-    walkability_w:   float = 3
-):
-    df = neigh_df.copy()
-
-    df = df[
-        (df['estimated_rent'] >= min_rent) &
-        (df['estimated_rent'] <= max_rent)
-    ]
-
-    if len(df) == 0:
-        return {"error": "No neighbourhoods in budget range"}
-
-    def norm(series):
-        mn, mx = series.min(), series.max()
-        if mx == mn:
-            return series * 0
-        return (series - mn) / (mx - mn)
-
-    df['safety_norm']      = norm(df['avg_night_safety'])
-    df['afford_norm']      = norm(df['estimated_rent'].max() - df['estimated_rent'])
-    df['nightlife_norm']   = norm(df['nightlife'])
-    df['family_norm']      = norm(df['family_friendly'])
-    df['walkability_norm'] = norm(df['walkability'])
-
-    total_w = (safety_w + affordability_w + nightlife_w + family_w + walkability_w) or 1
-
-    df['score'] = (
-        safety_w        * df['safety_norm'] +
-        affordability_w * df['afford_norm'] +
-        nightlife_w     * df['nightlife_norm'] +
-        family_w        * df['family_norm'] +
-        walkability_w   * df['walkability_norm']
-    ) / total_w * 10
-
-    df['score'] = df['score'].round(2)
-
-    top5 = df.nlargest(5, 'score')[[
-        'name', 'estimated_rent', 'avg_night_safety',
-        'avg_day_safety', 'walkability', 'nightlife',
-        'family_friendly', 'score'
-    ]].to_dict(orient='records')
-
-    return {"results": top5}
+def heatmap(hour: int = 22, category: str = "combined"):
+    if category not in ["combined", *CATEGORIES]:
+        raise HTTPException(422, f"category must be one of combined, {', '.join(CATEGORIES)}")
+    path = ARTIFACTS / "hourly_maps" / category / f"hour_{_hour(hour):02d}.json"
+    return {"hour": hour, "category": category, "data": json.loads(path.read_text())}
 
 
 @app.get("/safety")
-def get_point_safety(lat: float, lon: float, hour: int = 22):
-    score, category, prob = get_safety_score(lat, lon, hour)
-    return {
-        "lat": lat, "lon": lon, "hour": hour,
-        "safety_score": score,
-        "dominant_category": category,
-        "cluster_confidence": round(prob, 3)
-    }
+def safety(lat: float, lon: float, hour: int = 22):
+    key = (int(lat_grid(pd.Series([lat]))[0]), int(lon_grid(pd.Series([lon]))[0]), _hour(hour))
+    score, cat, prob = RISK.get(key, (10.0, "none", 0.0))           # no recorded crime -> safest
+    return {"lat": lat, "lon": lon, "hour": hour, "safety_score": score,
+            "dominant_category": cat, "cluster_confidence": round(float(prob), 3)}
+
+
+@app.get("/route")
+def route(start: str, end: str, hour: int = 22,
+          violent: float = Query(10, ge=0, le=10), sexual: float = Query(8, ge=0, le=10),
+          weapons: float = Query(7, ge=0, le=10), property: float = Query(5, ge=0, le=10),
+          drugs: float = Query(3, ge=0, le=10), other: float = Query(1, ge=0, le=10)):
+    s, e = parse_place(start), parse_place(end)
+    weights = {"violent": violent, "sexual": sexual, "weapons": weapons,
+               "property": property, "drugs": drugs, "other": other}
+    result = ROUTER.route(*s, *e, hour=_hour(hour), weights=weights)
+    if not result["safest"]["coords"]:
+        raise HTTPException(404, "No walking route between these points")
+    return {"start": {"lat": s[0], "lon": s[1]}, "end": {"lat": e[0], "lon": e[1]}, **result}
+
+
+@app.get("/neighbourhood")
+def neighbourhood(min_rent: float = 800, max_rent: float = 2000, safety_w: float = 10,
+                  affordability_w: float = 5, nightlife_w: float = 3, family_w: float = 3,
+                  walkability_w: float = 3):
+    if min_rent > max_rent:
+        raise HTTPException(422, "min_rent must be <= max_rent")
+    top = recommend(NEIGH, min_rent, max_rent, {"safety": safety_w, "affordability": affordability_w,
+                                                "nightlife": nightlife_w, "family": family_w,
+                                                "walkability": walkability_w})
+    if top.empty:
+        raise HTTPException(404, "No neighbourhoods in that rent range")
+    cols = ["name", "estimated_rent", "avg_night_safety", "avg_day_safety", "walkability",
+            "nightlife", "family_friendly", "score"]
+    return {"results": top[cols].to_dict(orient="records")}

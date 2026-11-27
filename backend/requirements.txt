@@ -2,13 +2,5 @@ fastapi
 uvicorn
 pandas
 numpy
-scikit-learn
-lightgbm
-xgboost
-osmnx
-networkx
+scipy
 geopy
-gdown
-python-multipart
-hdbscan
-pyarrow
