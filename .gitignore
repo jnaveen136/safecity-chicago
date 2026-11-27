@@ -1,12 +1,10 @@
+# raw/large data lives outside git (see README: Data/)
 Data/
-__pycache__/
-*.pkl
 *.parquet
 *.graphml
-node_modules/
+__pycache__/
 .ipynb_checkpoints/
-*.csv
-*.json
-notebooks/
-src/
-*.ipynb
+.pytest_cache/
+node_modules/
+frontend/dist/
+study-notes/

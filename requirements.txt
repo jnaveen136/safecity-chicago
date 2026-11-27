@@ -1,0 +1,15 @@
+pandas
+numpy
+scipy
+scikit-learn
+hdbscan
+xgboost
+lightgbm
+osmnx
+networkx
+requests
+pyarrow
+fastapi
+uvicorn
+geopy
+pytest
