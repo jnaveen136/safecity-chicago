@@ -40,6 +40,15 @@ ROUTER = Router()
 print("API ready.")
 
 
+MAX_SNAP_M = 1000   # a route end farther than this from any walkable street is rejected
+
+
+def _in_chicago(lat: float, lon: float, what: str = "point") -> None:
+    if not (LAT_MIN <= lat <= LAT_MAX and LON_MIN <= lon <= LON_MAX):
+        raise HTTPException(422, f"{what} ({lat:.4f}, {lon:.4f}) is outside Chicago "
+                                 f"(lat {LAT_MIN}..{LAT_MAX}, lon {LON_MIN}..{LON_MAX})")
+
+
 def _hour(hour: int) -> int:
     if not 0 <= hour <= 23:
         raise HTTPException(422, "hour must be 0..23")
@@ -69,9 +78,11 @@ def parse_place(text: str) -> tuple[float, float]:
     """Accept "lat,lon" directly (no geocoding needed) or an address."""
     try:
         lat, lon = (float(x) for x in text.split(","))
-        return lat, lon
     except ValueError:
         pass
+    else:
+        _in_chicago(lat, lon, f"'{text}'")
+        return lat, lon
     pt = geocode(text.strip())
     if pt is None:
         raise HTTPException(404, f"Could not find '{text}' in Chicago")
@@ -94,6 +105,7 @@ def heatmap(hour: int = 22, category: str = "combined"):
 
 @app.get("/safety")
 def safety(lat: float, lon: float, hour: int = 22):
+    _in_chicago(lat, lon)              # otherwise a point in New York would come back as "10 = safest"
     key = (int(lat_grid(pd.Series([lat]))[0]), int(lon_grid(pd.Series([lon]))[0]), _hour(hour))
     score, cat, prob = RISK.get(key, (10.0, "none", 0.0))           # no recorded crime -> safest
     return {"lat": lat, "lon": lon, "hour": hour, "safety_score": score,
@@ -109,6 +121,9 @@ def route(start: str, end: str, hour: int = 22,
     weights = {"violent": violent, "sexual": sexual, "weapons": weapons,
                "property": property, "drugs": drugs, "other": other}
     result = ROUTER.route(*s, *e, hour=_hour(hour), weights=weights)
+    for label, d in zip(("start", "end"), result["snap_distance_m"]):
+        if d > MAX_SNAP_M:              # e.g. a point in the lake or a suburb outside the city graph
+            raise HTTPException(422, f"The {label} is {d} m from the nearest walkable street in Chicago")
     if not result["safest"]["coords"]:
         raise HTTPException(404, "No walking route between these points")
     return {"start": {"lat": s[0], "lon": s[1]}, "end": {"lat": e[0], "lon": e[1]}, **result}
