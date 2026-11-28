@@ -14,37 +14,41 @@
     }
   },
   "B_forecast_2025": {
-    "rows_train": 61536,
+    "rows_train": 123072,
     "rows_test": 61536,
+    "train_target_years": [
+      2023,
+      2024
+    ],
     "Persistence (last year's score)": {
-      "R2": 0.6057,
-      "MAE": 0.5225
+      "R2": 0.6047,
+      "MAE": 0.5147
     },
     "2-year average": {
-      "R2": 0.6908,
-      "MAE": 0.4689
+      "R2": 0.6899,
+      "MAE": 0.4617
     },
     "XGBoost": {
-      "R2": 0.7297,
-      "MAE": 0.4677
+      "R2": 0.7343,
+      "MAE": 0.4584
     },
     "LightGBM": {
-      "R2": 0.7275,
-      "MAE": 0.4683
+      "R2": 0.735,
+      "MAE": 0.4559
     },
     "XGBoost + LightGBM average": {
-      "R2": 0.7303,
-      "MAE": 0.4667
+      "R2": 0.736,
+      "MAE": 0.4559
     },
     "top_features_xgb": {
-      "log_risk_lag1": 0.5920000076293945,
-      "safety_lag2": 0.1589999943971634,
-      "safety_lag1": 0.0820000022649765,
-      "count_lag1": 0.04399999976158142,
-      "avg_cluster_prob_lag1": 0.02199999988079071,
-      "nb_log_risk_lag1": 0.012000000104308128,
-      "community_area": 0.008999999612569809,
-      "lon_grid": 0.00800000037997961
+      "log_risk_lag1": 0.7239999771118164,
+      "safety_lag1": 0.11900000274181366,
+      "count_lag1": 0.03799999877810478,
+      "avg_cluster_prob_lag1": 0.02800000086426735,
+      "safety_lag2": 0.01899999938905239,
+      "nb_log_risk_lag1": 0.014000000432133675,
+      "community_area": 0.007000000216066837,
+      "lon_grid": 0.006000000052154064
     }
   }
 }
