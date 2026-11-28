@@ -34,7 +34,12 @@ export default function App() {
               {["combined", "violent", "sexual", "weapons", "property", "drugs", "other"].map((c) => (
                 <option key={c} value={c}>{c}</option>
               ))}
+              <option value="forecast">2026 forecast (XGBoost + LightGBM)</option>
             </select>
+            {category === "forecast" && (
+              <p className="muted">Predicted next-year score per cell-hour from 2022–2025 data only
+                (test R² 0.73 on 2025 vs 0.61 for "same as last year").</p>
+            )}
             <p className="muted">Green = safe (score 10), red = dangerous (score 0). Each dot is a ~500 m cell.</p>
           </label>
         )}

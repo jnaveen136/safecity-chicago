@@ -51,3 +51,10 @@ def test_category_heatmaps_share_one_scale_across_hours():
         for h in range(24)]
     assert max(peaks) == 1.0            # the worst cell-hour of the whole day is 1
     assert min(peaks) < 0.9             # quiet hours are genuinely paler, not re-scaled to 1
+
+
+def test_forecast_artifact_complete_and_in_range():
+    fc = pd.read_csv(ARTIFACTS / "forecast_2026.csv")
+    assert len(fc) % 24 == 0 and fc.hour.nunique() == 24          # every cell x 24 hours
+    assert not fc[["lat_grid", "lon_grid", "hour"]].duplicated().any()
+    assert fc.forecast_2026.between(0, 10).all()

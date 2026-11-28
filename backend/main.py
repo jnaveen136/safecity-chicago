@@ -3,9 +3,10 @@
     cd backend && uvicorn main:app --reload        (needs ../artifacts, built by the pipeline)
 
 Endpoints
-  GET /heatmap?hour=22&category=combined|violent|sexual|weapons|property|drugs|other
+  GET /heatmap?hour=22&category=combined|forecast|violent|sexual|weapons|property|drugs|other
   GET /safety?lat=..&lon=..&hour=..           safety score of the grid cell at that hour
   GET /route?start=..&end=..&hour=..&violent=..&sexual=..&weapons=..&property=..&drugs=..
+  GET /forecast?lat=..&lon=..&hour=..        ML (XGBoost + LightGBM) forecast of the 2026 score
   GET /neighbourhood?min_rent=..&max_rent=..&safety_w=..&affordability_w=..&nightlife_w=..
                     &family_w=..&walkability_w=..
 """
@@ -21,8 +22,8 @@ from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from safecity.config import (ARTIFACTS, CATEGORIES, LAT_MAX, LAT_MIN, LON_MAX,  # noqa: E402
-                             LON_MIN, lat_grid, lon_grid)
+from safecity.config import (ARTIFACTS, CATEGORIES, GRID, LAT_MAX, LAT_MIN,  # noqa: E402
+                             LON_MAX, LON_MIN, lat_grid, lon_grid)
 from safecity.neighbourhoods import recommend  # noqa: E402
 from safecity.routing import Router  # noqa: E402
 
@@ -36,6 +37,12 @@ risk = pd.read_csv(ARTIFACTS / "risk_scores.csv")
 RISK = {(r.lat_grid, r.lon_grid, r.hour): (r.safety_score, r.dominant_category, r.avg_cluster_prob)
         for r in risk.itertuples()}                                   # O(1) lookups instead of a DataFrame filter
 NEIGH = pd.read_csv(ARTIFACTS / "neighbourhood_data.csv")
+# Next-year forecast from the XGBoost + LightGBM ensemble (precomputed by safecity.models)
+fc = pd.read_csv(ARTIFACTS / "forecast_2026.csv")
+FORECAST = {(r.lat_grid, r.lon_grid, r.hour): (r.forecast_2026, r.safety_2025) for r in fc.itertuples()}
+FORECAST_MAP = {h: [{"lat": round(LAT_MIN + (a + 0.5) * GRID, 4), "lon": round(LON_MIN + (b + 0.5) * GRID, 4),
+                     "score": float(f)} for a, b, f in zip(g.lat_grid, g.lon_grid, g.forecast_2026)]
+                for h, g in fc.groupby("hour")}
 ROUTER = Router()
 print("API ready.")
 
@@ -97,8 +104,10 @@ def root():
 
 @app.get("/heatmap")
 def heatmap(hour: int = 22, category: str = "combined"):
-    if category not in ["combined", *CATEGORIES]:
-        raise HTTPException(422, f"category must be one of combined, {', '.join(CATEGORIES)}")
+    if category not in ["combined", "forecast", *CATEGORIES]:
+        raise HTTPException(422, f"category must be one of combined, forecast, {', '.join(CATEGORIES)}")
+    if category == "forecast":
+        return {"hour": hour, "category": category, "data": FORECAST_MAP.get(_hour(hour), [])}
     path = ARTIFACTS / "hourly_maps" / category / f"hour_{_hour(hour):02d}.json"
     return {"hour": hour, "category": category, "data": json.loads(path.read_text())}
 
@@ -110,6 +119,17 @@ def safety(lat: float, lon: float, hour: int = 22):
     score, cat, prob = RISK.get(key, (10.0, "none", 0.0))           # no recorded crime -> safest
     return {"lat": lat, "lon": lon, "hour": hour, "safety_score": score,
             "dominant_category": cat, "cluster_confidence": round(float(prob), 3)}
+
+
+@app.get("/forecast")
+def forecast(lat: float, lon: float, hour: int = 22):
+    """Next-year (2026) safety predicted by the XGBoost + LightGBM ensemble, trained on
+    past years only (test R2 0.73 on 2025). Scores are on the yearly scale used for training."""
+    _in_chicago(lat, lon)
+    key = (int(lat_grid(pd.Series([lat]))[0]), int(lon_grid(pd.Series([lon]))[0]), _hour(hour))
+    pred, last = FORECAST.get(key, (10.0, 10.0))
+    return {"lat": lat, "lon": lon, "hour": hour, "forecast_2026": float(pred), "safety_2025": float(last),
+            "model": "XGBoost + LightGBM average"}
 
 
 @app.get("/route")
