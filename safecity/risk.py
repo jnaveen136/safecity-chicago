@@ -13,6 +13,7 @@ Outputs (committed, small):
   artifacts/grid_risk.npz       per-category risk tensor [hour, category, lat, lon] used by the
                                 API to recompute danger with the user's own category weights
   artifacts/hourly_maps/*.json  heatmap points for the frontend
+                                (python -m safecity.risk --maps-only rebuilds them from the two files above)
 """
 import json
 
@@ -69,25 +70,51 @@ def category_tensor(df: pd.DataFrame) -> np.ndarray:
 
 
 def write_maps(scores: pd.DataFrame, tensor: np.ndarray) -> None:
-    base = ARTIFACTS / "hourly_maps"
-    centre = lambda g, origin: round(origin + (g + 0.5) * GRID, 4)  # noqa: E731
+    write_combined_maps(scores)
+    write_category_maps(tensor)
+
+
+def _centre(g, origin):
+    return round(origin + (g + 0.5) * GRID, 4)
+
+
+def write_combined_maps(scores: pd.DataFrame) -> None:
+    """Heatmap points per hour from the score table (already on one city-wide scale)."""
+    out = ARTIFACTS / "hourly_maps" / "combined"
+    out.mkdir(parents=True, exist_ok=True)
     for hour in range(24):
         h = scores[scores.hour == hour]
-        pts = [{"lat": centre(a, LAT_MIN), "lon": centre(b, LON_MIN), "score": float(s), "cat": c}
+        pts = [{"lat": _centre(a, LAT_MIN), "lon": _centre(b, LON_MIN), "score": float(s), "cat": c}
                for a, b, s, c in zip(h.lat_grid, h.lon_grid, h.safety_score, h.dominant_category)]
-        (base / "combined").mkdir(parents=True, exist_ok=True)
-        (base / "combined" / f"hour_{hour:02d}.json").write_text(json.dumps(pts))
-        for ci, cat in enumerate(CATEGORIES):
-            r = np.log1p(tensor[hour, ci] * SEVERITY[cat])
-            r = r / max(r.max(), 1e-9)
+        (out / f"hour_{hour:02d}.json").write_text(json.dumps(pts))
+
+
+def write_category_maps(tensor: np.ndarray) -> None:
+    """Danger (0..1) per category and hour.
+
+    Each category is normalised by its maximum over ALL 24 hours (not per hour),
+    so the hour slider is meaningful: at 4 am a category's map is genuinely
+    paler than at 10 pm. (Normalising per hour made every hour's worst cell
+    look equally red.)"""
+    for ci, cat in enumerate(CATEGORIES):
+        r_all = np.log1p(tensor[:, ci] * SEVERITY[cat])          # [hour, lat, lon]
+        r_all = r_all / max(float(r_all.max()), 1e-9)
+        out = ARTIFACTS / "hourly_maps" / cat
+        out.mkdir(parents=True, exist_ok=True)
+        for hour in range(24):
+            r = r_all[hour]
             ii, jj = np.nonzero(r > 0)
-            (base / cat).mkdir(parents=True, exist_ok=True)
-            (base / cat / f"hour_{hour:02d}.json").write_text(json.dumps(
-                [{"lat": centre(a, LAT_MIN), "lon": centre(b, LON_MIN), "danger": round(float(r[a, b]), 3)}
+            (out / f"hour_{hour:02d}.json").write_text(json.dumps(
+                [{"lat": _centre(a, LAT_MIN), "lon": _centre(b, LON_MIN), "danger": round(float(r[a, b]), 3)}
                  for a, b in zip(ii, jj)]))
 
 
 if __name__ == "__main__":
+    import sys
+    if "--maps-only" in sys.argv:          # rebuild the heatmap JSON from the committed artifacts
+        write_maps(pd.read_csv(ARTIFACTS / "risk_scores.csv"), np.load(ARTIFACTS / "grid_risk.npz")["risk"])
+        print("heatmaps rewritten")
+        sys.exit()
     ARTIFACTS.mkdir(exist_ok=True)
     crimes = add_grid(pd.read_parquet(DATA / "crimes_clustered.parquet"))
     scores = score_table(crimes)

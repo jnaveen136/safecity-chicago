@@ -42,3 +42,12 @@ def test_recommender_respects_budget():
     top = recommend(n, 900, 1300, {"safety": 10, "affordability": 5})
     assert len(top) and top.estimated_rent.between(900, 1300).all()
     assert top.score.is_monotonic_decreasing
+
+
+def test_category_heatmaps_share_one_scale_across_hours():
+    import json
+    peaks = [max((p["danger"] for p in json.loads(
+        (ARTIFACTS / "hourly_maps" / "violent" / f"hour_{h:02d}.json").read_text())), default=0)
+        for h in range(24)]
+    assert max(peaks) == 1.0            # the worst cell-hour of the whole day is 1
+    assert min(peaks) < 0.9             # quiet hours are genuinely paler, not re-scaled to 1
