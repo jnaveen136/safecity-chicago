@@ -38,3 +38,9 @@ def test_route_far_from_streets_is_rejected(client):
 def test_route_ok(client):
     r = client.get("/route", params={"start": "41.8781,-87.6298", "end": "41.7943,-87.5907", "hour": 22})
     assert r.status_code == 200 and r.json()["detour_pct"] >= 0
+
+
+def test_forecast_endpoint(client):
+    r = client.get("/forecast", params={"lat": 41.8781, "lon": -87.6298, "hour": 22})
+    assert r.status_code == 200 and 0 <= r.json()["forecast_2026"] <= 10
+    assert client.get("/heatmap", params={"hour": 22, "category": "forecast"}).json()["data"]
